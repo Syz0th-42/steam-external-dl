@@ -6,7 +6,7 @@
  *   3. Appearance (Auto, Vanilla Steam, SpaceTheme with live style previews)
  */
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { callable } from "@steambrew/client";
 import type {
   ActiveDebridJob,
@@ -500,9 +500,10 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   const [banner, setBanner] = useState<BannerState | null>(null);
 
   // GitHub Updater state
-  const [pluginVersion, setPluginVersion] = useState("3.0.0");
+  const [pluginVersion, setPluginVersion] = useState("3.0.2");
   const [updateInfo, setUpdateInfo] = useState<PluginUpdateCheckResponse | null>(null);
   const [updateInstalledVer, setUpdateInstalledVer] = useState<string | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   const applyManagerConfig = useCallback((dm?: DownloadManagerConfig, fallbackPath?: string, fallbackFound?: boolean) => {
     if (dm) {
@@ -519,8 +520,15 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
+    let timeoutId: number | null = null;
     try {
-      const res = await backendApi.getConfig();
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = window.setTimeout(
+          () => reject(new Error("Backend did not respond within 12s. Try restarting Steam or checking plugin logs.")),
+          12000
+        );
+      });
+      const res = await Promise.race([backendApi.getConfig(), timeoutPromise]);
       if (res.ok) {
         if (res.plugin_version) setPluginVersion(res.plugin_version);
         setTheme(res.theme || "auto");
@@ -553,25 +561,31 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
         text: err instanceof Error ? err.message : "Failed to connect to backend.",
       });
     } finally {
+      if (timeoutId !== null) window.clearTimeout(timeoutId);
       setLoading(false);
     }
   }, [applyManagerConfig]);
 
   useEffect(() => {
-    injectStyles(document);
-    setDetectedTheme(detectActiveTheme(document));
-    void loadConfig();
-    void backendApi
-      .checkPluginUpdate(false)
-      .then((res) => {
-        if (res && res.ok) {
-          setUpdateInfo(res);
-          if (res.current_version) setPluginVersion(res.current_version);
-        }
-      })
-      .catch(() => {
-        // Ignore offline/rate-limit errors silently
-      });
+    const ownerDoc = rootRef.current?.ownerDocument || document;
+    injectStyles(ownerDoc);
+    if (ownerDoc !== document) {
+      injectStyles(document);
+    }
+    setDetectedTheme(detectActiveTheme(ownerDoc));
+    void loadConfig().then(() => {
+      void backendApi
+        .checkPluginUpdate(false)
+        .then((res) => {
+          if (res && res.ok) {
+            setUpdateInfo(res);
+            if (res.current_version) setPluginVersion(res.current_version);
+          }
+        })
+        .catch(() => {
+          // Ignore offline/rate-limit errors silently
+        });
+    });
   }, [loadConfig]);
 
   const handleCheckUpdates = async () => {
@@ -1113,7 +1127,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   };
 
   return (
-    <div className="sedl-settings-root">
+    <div className="sedl-settings-root" ref={rootRef}>
       <div className="sedl-settings-header">
         <div>
           <h2 className="sedl-settings-title">

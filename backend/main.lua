@@ -16,9 +16,21 @@ end)
 
 local millennium = require("millennium")
 local fs = require("fs")
-local json = require("json")
+local raw_json = require("json")
 local logger = require("logger")
 local utils = require("utils")
+
+local sanitize_utf8 -- forward declaration (defined below)
+local json = {
+    decode = raw_json.decode,
+    encode = function(val)
+        local encoded = raw_json.encode(val)
+        if type(encoded) == "string" and encoded:find("[\128-\255]") and type(sanitize_utf8) == "function" then
+            return sanitize_utf8(encoded)
+        end
+        return encoded
+    end,
+}
 
 -- Silent Win32 FFI bindings (LuaJIT) so background PowerShell/process calls NEVER flash a terminal window
 local win32_ffi = nil
@@ -91,6 +103,24 @@ if ok_ffi and ffi then
             int32_t GetExitCodeProcess(void* hProcess, uint32_t* lpExitCode);
             void Sleep(uint32_t dwMilliseconds);
             int32_t CloseHandle(void* hObject);
+            int32_t MultiByteToWideChar(
+                uint32_t CodePage,
+                uint32_t dwFlags,
+                const char* lpMultiByteStr,
+                int32_t cbMultiByte,
+                uint16_t* lpWideCharStr,
+                int32_t cchWideChar
+            );
+            int32_t WideCharToMultiByte(
+                uint32_t CodePage,
+                uint32_t dwFlags,
+                const uint16_t* lpWideCharStr,
+                int32_t cchWideChar,
+                char* lpMultiByteStr,
+                int32_t cbMultiByte,
+                const char* lpDefaultChar,
+                int32_t* lpUsedDefaultChar
+            );
 
             void* ShellExecuteA(
                 void* hwnd,
@@ -421,10 +451,69 @@ local function append_log(level, message)
     end
 end
 
+local function is_valid_utf8(str)
+    if type(str) ~= "string" or str == "" then return true end
+    local i = 1
+    local len = #str
+    while i <= len do
+        local b1 = str:byte(i)
+        if b1 < 0x80 then
+            i = i + 1
+        elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= len then
+            local b2 = str:byte(i + 1)
+            if b2 < 0x80 or b2 > 0xBF then return false end
+            i = i + 2
+        elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= len then
+            local b2, b3 = str:byte(i + 1), str:byte(i + 2)
+            if b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF then return false end
+            i = i + 3
+        elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= len then
+            local b2, b3, b4 = str:byte(i + 1), str:byte(i + 2), str:byte(i + 3)
+            if b2 < 0x80 or b2 > 0xBF or b3 < 0x80 or b3 > 0xBF or b4 < 0x80 or b4 > 0xBF then return false end
+            i = i + 4
+        else
+            return false
+        end
+    end
+    return true
+end
+
+local function ansi_to_utf8(str)
+    if type(str) ~= "string" or str == "" then return "" end
+    if not str:find("[\128-\255]") or is_valid_utf8(str) then
+        return str
+    end
+    if win32_ffi then
+        local ok_conv, converted = pcall(function()
+            local C = win32_ffi.C
+            local wlen = C.MultiByteToWideChar(0, 0, str, #str, nil, 0)
+            if wlen <= 0 then return nil end
+            local wbuf = win32_ffi.new("uint16_t[?]", wlen)
+            if C.MultiByteToWideChar(0, 0, str, #str, wbuf, wlen) <= 0 then return nil end
+            local ulen = C.WideCharToMultiByte(65001, 0, wbuf, wlen, nil, 0, nil, nil)
+            if ulen <= 0 then return nil end
+            local ubuf = win32_ffi.new("char[?]", ulen)
+            if C.WideCharToMultiByte(65001, 0, wbuf, wlen, ubuf, ulen, nil, nil) <= 0 then return nil end
+            return win32_ffi.string(ubuf, ulen)
+        end)
+        if ok_conv and type(converted) == "string" and converted ~= "" then
+            return converted
+        end
+    end
+    return type(sanitize_utf8) == "function" and sanitize_utf8(str) or str
+end
+
+local function get_env_utf8(name)
+    local raw = os.getenv(name)
+    if not raw or raw == "" then return "" end
+    return ansi_to_utf8(raw)
+end
+
 local function expand_env_vars(path)
     local s = tostring(path or "")
     s = s:gsub("%%([^%%]+)%%", function(var_name)
-        return os.getenv(var_name) or ("%" .. var_name .. "%")
+        local v = get_env_utf8(var_name)
+        return v ~= "" and v or ("%" .. var_name .. "%")
     end)
     return s
 end
@@ -827,7 +916,7 @@ local function shell_open_ffi(target)
     return tonumber(win32_ffi.cast("intptr_t", ret)) > 32
 end
 
-local function sanitize_utf8(str)
+sanitize_utf8 = function(str)
     if type(str) ~= "string" or str == "" then return "" end
     local out = {}
     local i = 1
@@ -4529,7 +4618,7 @@ get_download_dirs = function()
         end
     end
 
-    local user_profile = os.getenv("USERPROFILE") or ""
+    local user_profile = get_env_utf8("USERPROFILE")
     if user_profile ~= "" then
         add_dir(user_profile .. "\\Downloads")
     end
@@ -4633,7 +4722,7 @@ local function scan_folder_for_fdm_partials(folder)
 end
 
 local function find_node_exe()
-    local user_profile = os.getenv("USERPROFILE") or ""
+    local user_profile = get_env_utf8("USERPROFILE")
     local candidates = {
         user_profile ~= "" and (user_profile .. [[\scoop\apps\nodejs-lts\current\node.exe]]) or "",
         user_profile ~= "" and (user_profile .. [[\scoop\apps\nodejs\current\node.exe]]) or "",
@@ -4653,7 +4742,7 @@ local function sync_fdm_sqlite_db(now)
     if (now - (state.fdm_last_db_sync or 0)) < 3 then return end
     state.fdm_last_db_sync = now
 
-    local local_app = os.getenv("LOCALAPPDATA") or ""
+    local local_app = get_env_utf8("LOCALAPPDATA")
     if local_app == "" then return end
     local db_path = normalize_win_path(local_app .. [[\Softdeluxe\Free Download Manager\db.sqlite]])
     if not is_file(db_path) then return end
@@ -4915,7 +5004,7 @@ local ARIA2_RPC_URL = "http://127.0.0.1:6800/jsonrpc"
 local function resolve_aria2_executable()
     local configured = normalize_win_path(state.config.aria2_path or "aria2c.exe")
     local plugin_dir = get_plugin_dir()
-    local user_profile = os.getenv("USERPROFILE") or ""
+    local user_profile = get_env_utf8("USERPROFILE")
 
     local candidates = {}
     if configured ~= "" then
@@ -5198,8 +5287,8 @@ local function resolve_hatchzip_executable()
     local hz = type(state.config.hatchzip) == "table" and state.config.hatchzip or {}
     local configured = normalize_win_path(hz.exe_path or "")
     local plugin_dir = get_plugin_dir()
-    local local_app = os.getenv("LOCALAPPDATA") or ""
-    local user_profile = os.getenv("USERPROFILE") or ""
+    local local_app = get_env_utf8("LOCALAPPDATA")
+    local user_profile = get_env_utf8("USERPROFILE")
 
     local candidates = {}
     if configured ~= "" then
@@ -5292,7 +5381,7 @@ end
 function browse_hatchzip_exe()
     ensure_initialized()
     local info = serialize_hatchzip()
-    local init_dir = (os.getenv("LOCALAPPDATA") or [[C:\Program Files]]) .. [[\Programs\HatchZip]]
+    local init_dir = (get_env_utf8("LOCALAPPDATA") ~= "" and get_env_utf8("LOCALAPPDATA") or [[C:\Program Files]]) .. [[\Programs\HatchZip]]
     if info.resolved_exe ~= "" then
         local ok_p, parent = pcall(fs.parent_path, info.resolved_exe)
         if ok_p and parent and parent ~= "" then init_dir = parent end

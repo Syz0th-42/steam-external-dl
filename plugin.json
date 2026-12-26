@@ -3,6 +3,6 @@
   "name": "steam-external-dl",
   "common_name": "Steam External DL",
   "description": "Injects a native-looking external download purchase option card on Steam Store game pages using Hydra-format JSON sources and sends direct download links straight to your download manager (FDM, IDM, JDownloader, etc.).",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "backendType": "lua"
 }
