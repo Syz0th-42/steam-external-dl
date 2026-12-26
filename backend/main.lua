@@ -872,8 +872,22 @@ local function sanitize_utf8(str)
     return table.concat(out)
 end
 
+local function get_safe_temp_dir()
+    local env_tmp = normalize_win_path(os.getenv("TEMP") or os.getenv("TMP") or "")
+    -- Use %TEMP% only when it is pure printable ASCII (CreateProcessA / curl.exe can mangle
+    -- non-ASCII Windows usernames like Turkish/Cyrillic/CJK paths). Otherwise use plugin_dir\.sedl_tmp.
+    if env_tmp ~= "" and not env_tmp:find("[\128-\255]") and is_dir(env_tmp) then
+        return env_tmp
+    end
+    local fallback = normalize_win_path(fs.join(get_plugin_dir(), ".sedl_tmp"))
+    if not is_dir(fallback) then
+        pcall(fs.create_directories, fallback)
+    end
+    return is_dir(fallback) and fallback or get_plugin_dir()
+end
+
 local function run_powershell(script, sta, timeout_ms)
-    local utf8_script = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); " .. tostring(script or "")
+    local utf8_script = "try { [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false) } catch {}; " .. tostring(script or "")
     local encoded = base64_encode(to_utf16le(utf8_script))
     local sta_flag = sta and "-STA " or ""
     local cmd = string.format(
@@ -1362,7 +1376,7 @@ local function parse_hydra_payload(data, fallback_name)
 end
 
 local function fetch_remote_text(url)
-    local tmp_dir = normalize_win_path(os.getenv("TEMP") or os.getenv("TMP") or get_plugin_dir())
+    local tmp_dir = get_safe_temp_dir()
     state.http_req_seq = (state.http_req_seq or 0) + 1
     local tmp_path = normalize_win_path(fs.join(tmp_dir, string.format("sedl_remote_%d_%d.json", os.time(), state.http_req_seq)))
 
@@ -2234,7 +2248,7 @@ local function http_api_request(method, url, headers, body, content_type, timeou
     if win32_ffi then
         state.http_req_seq = (state.http_req_seq or 0) + 1
         local seq = state.http_req_seq
-        local tmp_dir = normalize_win_path(os.getenv("TEMP") or os.getenv("TMP") or get_plugin_dir())
+        local tmp_dir = get_safe_temp_dir()
         local stamp = string.format("%d_%d", os.time(), seq)
         local resp_file = normalize_win_path(fs.join(tmp_dir, "sedl_http_resp_" .. stamp .. ".tmp"))
         local req_file = nil
@@ -3316,10 +3330,16 @@ function install_plugin_update(payload)
     end
 
     local plugin_dir = normalize_win_path(get_plugin_dir())
-    local tmp_dir = normalize_win_path(os.getenv("TEMP") or os.getenv("TMP") or plugin_dir)
     local stamp = tostring(os.time())
-    local zip_path = normalize_win_path(fs.join(tmp_dir, "sedl_update_" .. stamp .. ".zip"))
-    local stage_dir = normalize_win_path(fs.join(tmp_dir, "sedl_update_stage_" .. stamp))
+    local work_dir = normalize_win_path(fs.join(plugin_dir, ".sedl_update_tmp_" .. stamp))
+    pcall(fs.create_directories, work_dir)
+    if not is_dir(work_dir) then
+        work_dir = get_safe_temp_dir()
+    end
+    local zip_path = normalize_win_path(fs.join(work_dir, "release.zip"))
+    local stage_dir = normalize_win_path(fs.join(work_dir, "stage"))
+    local ps_file = normalize_win_path(fs.join(work_dir, "apply.ps1"))
+    local res_file = normalize_win_path(fs.join(work_dir, "result.json"))
 
     append_log("INFO", string.format("Downloading plugin update v%s from %s", tostring(check.latest_version), dl_url))
 
@@ -3363,60 +3383,105 @@ function install_plugin_update(payload)
         end
     end
 
-    -- 2. Extract and apply files in-place while strictly preserving user config.json, sources/, and logs
-    local ps_apply = string.format(
-        "$ProgressPreference='SilentlyContinue'; " ..
-        "$zip = '%s'; $stage = '%s'; $target = '%s'; " ..
-        "$cfgPath = Join-Path $target 'config.json'; " ..
-        "$cfgBak = Join-Path $target 'config.json.update.bak'; " ..
-        "try { " ..
-        "  if (Test-Path -LiteralPath $cfgPath) { Copy-Item -LiteralPath $cfgPath -Destination $cfgBak -Force }; " ..
-        "  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }; " ..
-        "  Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force; " ..
-        "  $manifest = Get-ChildItem -LiteralPath $stage -Filter 'plugin.json' -Recurse -File -Force | Sort-Object { $_.FullName.Length } | Select-Object -First 1; " ..
-        "  if (-not $manifest) { throw 'Release archive is missing plugin.json.' }; " ..
-        "  $root = $manifest.DirectoryName; " ..
-        "  $copied = 0; $skippedLocked = 0; " ..
-        "  Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object { " ..
-        "    $rel = $_.FullName.Substring($root.Length).TrimStart('\\', '/'); " ..
-        "    $relLow = $rel.ToLowerInvariant().Replace('/', '\\'); " ..
-        "    if ($relLow -eq 'config.json' -or $relLow -like 'config.json.*' -or $relLow -like 'sources\\*' -or $relLow -like 'node_modules\\*' -or $relLow -like '*.log' -or $relLow -like '.git\\*') { return }; " ..
-        "    $dest = Join-Path $target $rel; " ..
-        "    $destDir = Split-Path -Parent $dest; " ..
-        "    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }; " ..
-        "    try { Copy-Item -LiteralPath $_.FullName -Destination $dest -Force; $copied++ } " ..
-        "    catch { if ($relLow -eq 'aria2c.exe' -or $relLow -eq 'hz.exe') { $skippedLocked++ } else { throw } } " ..
-        "  }; " ..
-        "  if (Test-Path -LiteralPath $cfgBak) { " ..
-        "    if (-not (Test-Path -LiteralPath $cfgPath) -or (Get-Item -LiteralPath $cfgPath).Length -eq 0) { Copy-Item -LiteralPath $cfgBak -Destination $cfgPath -Force }; " ..
-        "    Remove-Item -LiteralPath $cfgBak -Force -ErrorAction SilentlyContinue " ..
-        "  }; " ..
-        "  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue; " ..
-        "  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; " ..
-        "  ConvertTo-Json -InputObject ([PSCustomObject]@{ ok=$true; copied=$copied; skipped_locked=$skippedLocked }) -Compress " ..
-        "} catch { " ..
-        "  if (Test-Path -LiteralPath $cfgBak) { " ..
-        "    if (-not (Test-Path -LiteralPath $cfgPath) -or (Get-Item -LiteralPath $cfgPath).Length -eq 0) { Copy-Item -LiteralPath $cfgBak -Destination $cfgPath -Force }; " ..
-        "    Remove-Item -LiteralPath $cfgBak -Force -ErrorAction SilentlyContinue " ..
-        "  }; " ..
-        "  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue; " ..
-        "  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; " ..
-        "  ConvertTo-Json -InputObject ([PSCustomObject]@{ ok=$false; error=$_.Exception.Message }) -Compress " ..
+    -- 2. Write a standalone .ps1 script using .NET ZipFile (never calls Expand-Archive/Write-Progress,
+    --    zero -EncodedCommand length/encoding bugs, writes JSON result directly to result.json,
+    --    and strictly preserves config.json, sources/, and logs).
+    local ps_lines = {
+        "$ErrorActionPreference = 'Stop'",
+        "$ProgressPreference = 'SilentlyContinue'",
+        string.format("$zip = '%s'", ps_escape_single(zip_path)),
+        string.format("$stage = '%s'", ps_escape_single(stage_dir)),
+        string.format("$target = '%s'", ps_escape_single(plugin_dir)),
+        string.format("$resFile = '%s'", ps_escape_single(res_file)),
+        "$cfgPath = Join-Path $target 'config.json'",
+        "$cfgBak = Join-Path $target 'config.json.update.bak'",
+        "$utf8 = New-Object System.Text.UTF8Encoding($false)",
+        "try {",
+        "  if (Test-Path -LiteralPath $cfgPath) { Copy-Item -LiteralPath $cfgPath -Destination $cfgBak -Force }",
+        "  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }",
+        "  Add-Type -AssemblyName System.IO.Compression.FileSystem",
+        "  [System.IO.Compression.ZipFile]::ExtractToDirectory($zip, $stage)",
+        "  $manifest = Get-ChildItem -LiteralPath $stage -Filter 'plugin.json' -Recurse -File -Force | Sort-Object { $_.FullName.Length } | Select-Object -First 1",
+        "  if (-not $manifest) { throw 'Release archive is missing plugin.json.' }",
+        "  $root = $manifest.DirectoryName",
+        "  $copied = 0",
+        "  $skippedLocked = 0",
+        "  $manifestItem = $null",
+        "  $allFiles = @(Get-ChildItem -LiteralPath $root -Recurse -File -Force)",
+        "  foreach ($f in $allFiles) {",
+        "    $rel = $f.FullName.Substring($root.Length).TrimStart('\\', '/')",
+        "    $relLow = $rel.ToLowerInvariant().Replace('/', '\\')",
+        "    if ($relLow -eq 'config.json' -or $relLow -like 'config.json.*' -or $relLow -like 'sources\\*' -or $relLow -like 'node_modules\\*' -or $relLow -like '*.log' -or $relLow -like '.git\\*' -or $relLow -like '.sedl_update_tmp*') { continue }",
+        "    if ($relLow -eq 'plugin.json') { $manifestItem = $f; continue }",
+        "    $dest = Join-Path $target $rel",
+        "    $destDir = Split-Path -Parent $dest",
+        "    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }",
+        "    try { Copy-Item -LiteralPath $f.FullName -Destination $dest -Force; $copied++ }",
+        "    catch { if ($relLow -eq 'aria2c.exe' -or $relLow -eq 'hz.exe') { $skippedLocked++ } else { throw } }",
+        "  }",
+        "  if ($manifestItem) {",
+        "    Copy-Item -LiteralPath $manifestItem.FullName -Destination (Join-Path $target 'plugin.json') -Force",
+        "    $copied++",
+        "  }",
+        "  if (Test-Path -LiteralPath $cfgBak) {",
+        "    if (-not (Test-Path -LiteralPath $cfgPath) -or (Get-Item -LiteralPath $cfgPath).Length -eq 0) { Copy-Item -LiteralPath $cfgBak -Destination $cfgPath -Force }",
+        "    Remove-Item -LiteralPath $cfgBak -Force -ErrorAction SilentlyContinue",
+        "  }",
+        "  $jsonOut = ConvertTo-Json -InputObject ([PSCustomObject]@{ ok=$true; copied=$copied; skipped_locked=$skippedLocked }) -Compress",
+        "  [System.IO.File]::WriteAllText($resFile, $jsonOut, $utf8)",
+        "} catch {",
+        "  if (Test-Path -LiteralPath $cfgBak) {",
+        "    if (-not (Test-Path -LiteralPath $cfgPath) -or (Get-Item -LiteralPath $cfgPath).Length -eq 0) { Copy-Item -LiteralPath $cfgBak -Destination $cfgPath -Force }",
+        "    Remove-Item -LiteralPath $cfgBak -Force -ErrorAction SilentlyContinue",
+        "  }",
+        "  $jsonOut = ConvertTo-Json -InputObject ([PSCustomObject]@{ ok=$false; error=[string]$_.Exception.Message }) -Compress",
+        "  [System.IO.File]::WriteAllText($resFile, $jsonOut, $utf8)",
         "}",
-        ps_escape_single(zip_path),
-        ps_escape_single(stage_dir),
-        ps_escape_single(plugin_dir)
-    )
+    }
 
-    local out, perr = run_powershell(ps_apply, false, 60000)
-    if perr then
-        return json.encode({ ok = false, error = "Update extraction failed: " .. sanitize_utf8(tostring(perr)) })
+    local ok_w, werr = write_text_file(ps_file, table.concat(ps_lines, "\r\n"))
+    if not ok_w then
+        return json.encode({ ok = false, error = "Failed to stage updater script: " .. sanitize_utf8(tostring(werr)) })
     end
 
-    local last_line = (out and out:match("([^\r\n]+)$")) or out or ""
-    local parsed = decode_json_safe(last_line)
+    local ps_cmd = string.format(
+        'powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File %s',
+        quote_win_arg(ps_file)
+    )
+    local out, perr
+    if win32_ffi then
+        out, perr = run_command_silent_ffi(ps_cmd, 90000)
+    else
+        local pipe = io.popen(ps_cmd, "r")
+        if pipe then
+            out = pipe:read("*a") or ""
+            pipe:close()
+        else
+            perr = "Failed to start PowerShell updater"
+        end
+    end
+
+    local parsed = nil
+    if is_file(res_file) then
+        local raw_res = read_text_file(res_file)
+        parsed = decode_json_safe(raw_res)
+    end
+
+    -- Clean up temporary update workspace completely
+    pcall(os.remove, zip_path)
+    pcall(os.remove, ps_file)
+    pcall(os.remove, res_file)
+    if work_dir:find("%.sedl_update_tmp_") then
+        if win32_ffi then
+            run_command_silent_ffi(string.format('cmd.exe /c rmdir /s /q %s', quote_win_arg(work_dir)), 10000)
+        end
+    end
+
     if type(parsed) ~= "table" or not parsed.ok then
-        local err_msg = (type(parsed) == "table" and parsed.error) or "Failed to apply update files."
+        local err_msg = (type(parsed) == "table" and parsed.error)
+            or perr
+            or (out and trim(out) ~= "" and trim(out):sub(1, 240))
+            or "Failed to apply update files."
         append_log("ERROR", "Plugin auto-update failed: " .. tostring(err_msg))
         return json.encode({ ok = false, error = sanitize_utf8(tostring(err_msg)) })
     end
@@ -4888,7 +4953,7 @@ end
 
 local function aria2_curl_post(body, timeout_sec)
     if not win32_ffi then return nil, "ffi unavailable" end
-    local tmp_dir = normalize_win_path(os.getenv("TEMP") or os.getenv("TMP") or get_plugin_dir())
+    local tmp_dir = get_safe_temp_dir()
     local tmp_file = fs.join(tmp_dir, string.format("sedl_aria2_%d.json", state.aria2_rpc_seq or 1))
     local fh = io.open(tmp_file, "wb")
     if not fh then
