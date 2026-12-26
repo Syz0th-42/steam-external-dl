@@ -1,0 +1,27 @@
+{
+  "name": "steam-external-dl",
+  "version": "1.0.0",
+  "description": "Steam Millennium plugin for external download sources (Hydra JSON format) with Free Download Manager handoff.",
+  "private": true,
+  "type": "module",
+  "main": ".millennium/Dist/index.js",
+  "scripts": {
+    "build": "millennium-ttc --build prod --no-update",
+    "dev": "millennium-ttc --build dev --watch --no-update",
+    "build:webkit": "node -e \"import('esbuild').then(e=>e.build({entryPoints:['frontend/index.tsx'],bundle:true,minify:true,format:'iife',target:'es2020',outfile:'.millennium/Dist/webkit.js',define:{'process.env.NODE_ENV':'\\\"production\\\"'},plugins:[{name:'webkit-steambrew-shim',setup(b){b.onResolve({filter:/^@steambrew\\/client$/},a=>({path:a.path,namespace:'shim'}));b.onLoad({filter:/.*/,namespace:'shim'},()=>({contents:'export const definePlugin=fn=>fn;export const callable=undefined;export const findClassModule=undefined;'}))}}]})).catch(err=>{console.error(err);process.exit(1);})\"",
+    "build:all": "npm run build && npm run build:webkit",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@steambrew/client": "^5.8.5"
+  },
+  "devDependencies": {
+    "@steambrew/ttc": "^3.3.7",
+    "@types/react": "^18.3.0",
+    "@types/react-dom": "^18.3.0",
+    "esbuild": "^0.24.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "typescript": "^5.6.3"
+  }
+}

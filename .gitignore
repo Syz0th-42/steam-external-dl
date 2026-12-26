@@ -1,0 +1,13 @@
+node_modules/
+config.json
+*.log
+*.7z
+*.zip
+sources/*.json
+aria2c.exe
+hz.exe
+.sedl_fdm_db.cjs
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

@@ -1,0 +1,8 @@
+{
+  "$schema": "https://raw.githubusercontent.com/SteamClientHomebrew/Millennium/main/src/sys/plugin-schema.json",
+  "name": "steam-external-dl",
+  "common_name": "Steam External DL",
+  "description": "Injects a native-looking external download purchase option card on Steam Store game pages using Hydra-format JSON sources and sends direct download links straight to your download manager (FDM, IDM, JDownloader, etc.).",
+  "version": "3.0.0",
+  "backendType": "lua"
+}
