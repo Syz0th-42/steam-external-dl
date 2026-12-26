@@ -323,7 +323,10 @@ local state = {
     config = {
         sources = {},
         theme = "auto",
-        open_mode = "manager",
+        open_mode = "aria2",
+        aria2_path = "aria2c.exe",
+        download_dir = "",
+        download_dirs = {},
         fdm_path = "",
         download_manager = {
             id = "fdm",
@@ -335,8 +338,15 @@ local state = {
             provider = "none",
             api_key = "",
             auto_download = true,
+            add_only_if_cached = false,
+        },
+        hatchzip = {
+            enabled = true,
+            exe_path = "hz.exe",
+            keep_archive = false,
         },
         active_debrid_jobs = {},
+        aria2_meta = {},
     },
     -- source_id -> { name, entries = { { title, norm_title, uris, fileSize, uploadDate } }, error }
     cache = {},
@@ -1494,7 +1504,10 @@ local function load_config()
     local raw = read_text_file(cfg_path)
     local loaded = decode_json_safe(raw)
     if type(loaded) ~= "table" then
-        append_log("WARN", "config.json invalid; resetting to defaults.")
+        if raw and trim(raw) ~= "" then
+            pcall(write_text_file, cfg_path .. ".corrupt.bak", raw)
+        end
+        append_log("WARN", "config.json invalid; backed up to config.json.corrupt.bak and using defaults.")
         save_config()
         return
     end
@@ -1519,9 +1532,9 @@ local function load_config()
     local theme = tostring(loaded.theme or "auto"):lower()
     if not VALID_THEMES[theme] then theme = "auto" end
 
-    local open_mode = tostring(loaded.open_mode or "manager"):lower()
+    local open_mode = tostring(loaded.open_mode or "aria2"):lower()
     if open_mode == "steam_browser" then open_mode = "aria2" end
-    if not VALID_OPEN_MODES[open_mode] then open_mode = "manager" end
+    if not VALID_OPEN_MODES[open_mode] then open_mode = "aria2" end
 
     local legacy_fdm = normalize_win_path(loaded.fdm_path or "")
     local dm_raw = loaded.download_manager
@@ -1555,7 +1568,17 @@ local function load_config()
         provider = debrid_provider,
         api_key = trim(debrid_raw.api_key or ""),
         auto_download = debrid_raw.auto_download ~= false,
+        add_only_if_cached = debrid_raw.add_only_if_cached == true,
     }
+
+    local hz_raw = type(loaded.hatchzip) == "table" and loaded.hatchzip or {}
+    local hz_cfg = {
+        enabled = hz_raw.enabled ~= false,
+        exe_path = trim(hz_raw.exe_path or "") ~= "" and normalize_win_path(hz_raw.exe_path) or "hz.exe",
+        keep_archive = hz_raw.keep_archive == true,
+    }
+
+    local aria2_meta = type(loaded.aria2_meta) == "table" and loaded.aria2_meta or {}
 
     local active_jobs = {}
     if type(loaded.active_debrid_jobs) == "table" then
@@ -1591,8 +1614,16 @@ local function load_config()
         download_dirs = raw_dl_dirs,
         download_manager = dm_cfg,
         debrid = debrid_cfg,
+        hatchzip = hz_cfg,
         active_debrid_jobs = active_jobs,
+        aria2_meta = aria2_meta,
     }
+    if trim(loaded.torbox_api_key or "") ~= "" then
+        state.config.torbox_api_key = trim(loaded.torbox_api_key)
+    end
+    if loaded.add_only_if_cached == true then
+        state.config.add_only_if_cached = true
+    end
 end
 
 local function load_source_into_cache(src, force)
@@ -3336,27 +3367,38 @@ function install_plugin_update(payload)
     local ps_apply = string.format(
         "$ProgressPreference='SilentlyContinue'; " ..
         "$zip = '%s'; $stage = '%s'; $target = '%s'; " ..
+        "$cfgPath = Join-Path $target 'config.json'; " ..
+        "$cfgBak = Join-Path $target 'config.json.update.bak'; " ..
         "try { " ..
+        "  if (Test-Path -LiteralPath $cfgPath) { Copy-Item -LiteralPath $cfgPath -Destination $cfgBak -Force }; " ..
         "  if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }; " ..
         "  Expand-Archive -LiteralPath $zip -DestinationPath $stage -Force; " ..
-        "  $manifest = Get-ChildItem -LiteralPath $stage -Filter 'plugin.json' -Recurse -File | Sort-Object { $_.FullName.Length } | Select-Object -First 1; " ..
+        "  $manifest = Get-ChildItem -LiteralPath $stage -Filter 'plugin.json' -Recurse -File -Force | Sort-Object { $_.FullName.Length } | Select-Object -First 1; " ..
         "  if (-not $manifest) { throw 'Release archive is missing plugin.json.' }; " ..
         "  $root = $manifest.DirectoryName; " ..
         "  $copied = 0; $skippedLocked = 0; " ..
-        "  Get-ChildItem -LiteralPath $root -Recurse -File | ForEach-Object { " ..
+        "  Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object { " ..
         "    $rel = $_.FullName.Substring($root.Length).TrimStart('\\', '/'); " ..
         "    $relLow = $rel.ToLowerInvariant().Replace('/', '\\'); " ..
-        "    if ($relLow -eq 'config.json' -or $relLow -like 'sources\\*' -or $relLow -like 'node_modules\\*' -or $relLow -like '*.log' -or $relLow -like '.git\\*') { return }; " ..
+        "    if ($relLow -eq 'config.json' -or $relLow -like 'config.json.*' -or $relLow -like 'sources\\*' -or $relLow -like 'node_modules\\*' -or $relLow -like '*.log' -or $relLow -like '.git\\*') { return }; " ..
         "    $dest = Join-Path $target $rel; " ..
         "    $destDir = Split-Path -Parent $dest; " ..
         "    if (-not (Test-Path -LiteralPath $destDir)) { New-Item -ItemType Directory -Path $destDir -Force | Out-Null }; " ..
         "    try { Copy-Item -LiteralPath $_.FullName -Destination $dest -Force; $copied++ } " ..
         "    catch { if ($relLow -eq 'aria2c.exe' -or $relLow -eq 'hz.exe') { $skippedLocked++ } else { throw } } " ..
         "  }; " ..
+        "  if (Test-Path -LiteralPath $cfgBak) { " ..
+        "    if (-not (Test-Path -LiteralPath $cfgPath) -or (Get-Item -LiteralPath $cfgPath).Length -eq 0) { Copy-Item -LiteralPath $cfgBak -Destination $cfgPath -Force }; " ..
+        "    Remove-Item -LiteralPath $cfgBak -Force -ErrorAction SilentlyContinue " ..
+        "  }; " ..
         "  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue; " ..
         "  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; " ..
         "  ConvertTo-Json -InputObject ([PSCustomObject]@{ ok=$true; copied=$copied; skipped_locked=$skippedLocked }) -Compress " ..
         "} catch { " ..
+        "  if (Test-Path -LiteralPath $cfgBak) { " ..
+        "    if (-not (Test-Path -LiteralPath $cfgPath) -or (Get-Item -LiteralPath $cfgPath).Length -eq 0) { Copy-Item -LiteralPath $cfgBak -Destination $cfgPath -Force }; " ..
+        "    Remove-Item -LiteralPath $cfgBak -Force -ErrorAction SilentlyContinue " ..
+        "  }; " ..
         "  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue; " ..
         "  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; " ..
         "  ConvertTo-Json -InputObject ([PSCustomObject]@{ ok=$false; error=$_.Exception.Message }) -Compress " ..
