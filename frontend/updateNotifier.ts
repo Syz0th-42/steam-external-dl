@@ -15,6 +15,179 @@ import type { PluginUpdateCheckResponse, PluginUpdateInstallResponse } from "./m
 const TOAST_ID = "sedl-update-toast";
 const STYLE_ID = "sedl-update-toast-style";
 const DISMISS_STORAGE_KEY = "sedl_dismissed_update_ver";
+const UPDATE_CACHE_STORAGE_KEY = "sedl_github_update_cache_v1";
+const UPDATE_CACHE_TTL_MS = 30 * 60 * 1000;
+const GITHUB_REPO = "Syz0th-42/steam-external-dl";
+const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
+const GITHUB_RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases/latest`;
+export const PLUGIN_CURRENT_VERSION = "3.0.3";
+
+function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    (v || "")
+      .trim()
+      .replace(/^[vV]/, "")
+      .split("-")[0]
+      .split(".")
+      .map((n) => Number.parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(pa.length, pb.length, 3);
+  for (let i = 0; i < len; i++) {
+    const va = pa[i] ?? 0;
+    const vb = pb[i] ?? 0;
+    if (va > vb) return 1;
+    if (va < vb) return -1;
+  }
+  return 0;
+}
+
+let memoryUpdateCache: { expiresAt: number; result: PluginUpdateCheckResponse } | null = null;
+
+/**
+ * Checks GitHub Releases directly from browser JS (`fetch`) so passive startup & Store page
+ * checks never block or invoke `millennium.luavm64.exe` (and never spawn curl/PowerShell).
+ */
+export async function checkGithubUpdateFromFrontend(
+  currentVersion: string = PLUGIN_CURRENT_VERSION,
+  force = false
+): Promise<PluginUpdateCheckResponse> {
+  const curVer = (currentVersion || PLUGIN_CURRENT_VERSION).trim().replace(/^[vV]/, "") || PLUGIN_CURRENT_VERSION;
+  const now = Date.now();
+
+  if (!force) {
+    if (memoryUpdateCache && memoryUpdateCache.expiresAt > now) {
+      const cached = { ...memoryUpdateCache.result };
+      cached.current_version = curVer;
+      cached.update_available = compareSemver(cached.latest_version || curVer, curVer) > 0;
+      return cached;
+    }
+    try {
+      const raw = window.localStorage.getItem(UPDATE_CACHE_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { expiresAt?: number; result?: PluginUpdateCheckResponse };
+        if (parsed && typeof parsed.expiresAt === "number" && parsed.expiresAt > now && parsed.result?.ok) {
+          const cached = { ...parsed.result };
+          cached.current_version = curVer;
+          cached.update_available = compareSemver(cached.latest_version || curVer, curVer) > 0;
+          memoryUpdateCache = { expiresAt: parsed.expiresAt, result: cached };
+          return cached;
+        }
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+
+  try {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller ? window.setTimeout(() => controller.abort(), 8000) : null;
+    const resp = await fetch(GITHUB_RELEASES_API, {
+      method: "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+      },
+      signal: controller?.signal,
+    });
+    if (timer !== null) window.clearTimeout(timer);
+
+    if (resp.status === 404) {
+      return {
+        ok: true,
+        repo: GITHUB_REPO,
+        repo_url: GITHUB_REPO_URL,
+        current_version: curVer,
+        latest_version: curVer,
+        update_available: false,
+        release_url: `${GITHUB_REPO_URL}/releases`,
+        message: "No GitHub releases published yet.",
+      };
+    }
+
+    if (!resp.ok) {
+      return {
+        ok: false,
+        repo: GITHUB_REPO,
+        repo_url: GITHUB_REPO_URL,
+        current_version: curVer,
+        update_available: false,
+        error: `GitHub HTTP ${resp.status}`,
+      };
+    }
+
+    const data = (await resp.json()) as {
+      tag_name?: string;
+      name?: string;
+      body?: string;
+      html_url?: string;
+      zipball_url?: string;
+      published_at?: string;
+      assets?: Array<{ name?: string; browser_download_url?: string; size?: number }>;
+    };
+
+    const tagName = (data.tag_name || "").trim();
+    const latestVer = tagName.replace(/^[vV]/, "") || curVer;
+
+    let downloadUrl = "";
+    let assetName = "";
+    let assetSize = 0;
+    if (Array.isArray(data.assets)) {
+      for (const a of data.assets) {
+        const aname = (a?.name || "").trim();
+        const aurl = (a?.browser_download_url || "").trim();
+        if (aurl && aname.toLowerCase().endsWith(".zip")) {
+          downloadUrl = aurl;
+          assetName = aname;
+          assetSize = Number(a.size || 0);
+          break;
+        }
+      }
+    }
+    if (!downloadUrl && data.zipball_url) {
+      downloadUrl = data.zipball_url.trim();
+      assetName = "source.zip";
+    }
+
+    const rawNotes = (data.body || "").trim();
+    const notes = rawNotes.length > 1200 ? `${rawNotes.slice(0, 1200)}...` : rawNotes;
+
+    const result: PluginUpdateCheckResponse = {
+      ok: true,
+      repo: GITHUB_REPO,
+      repo_url: GITHUB_REPO_URL,
+      current_version: curVer,
+      latest_version: latestVer,
+      tag_name: tagName,
+      update_available: compareSemver(latestVer, curVer) > 0,
+      release_name: (data.name || tagName || `v${latestVer}`).trim(),
+      release_notes: notes,
+      release_url: (data.html_url || `${GITHUB_REPO_URL}/releases`).trim(),
+      download_url: downloadUrl,
+      asset_name: assetName,
+      asset_size: assetSize,
+      published_at: (data.published_at || "").trim(),
+    };
+
+    const entry = { expiresAt: now + UPDATE_CACHE_TTL_MS, result };
+    memoryUpdateCache = entry;
+    try {
+      window.localStorage.setItem(UPDATE_CACHE_STORAGE_KEY, JSON.stringify(entry));
+    } catch {
+      // Ignore storage quota errors
+    }
+
+    return result;
+  } catch (err) {
+    return {
+      ok: false,
+      repo: GITHUB_REPO,
+      repo_url: GITHUB_REPO_URL,
+      current_version: curVer,
+      update_available: false,
+      error: err instanceof Error ? err.message : "Could not reach GitHub Releases.",
+    };
+  }
+}
 
 export interface UpdateNotifierControls {
   checkUpdate: (force?: boolean) => Promise<string | PluginUpdateCheckResponse>;

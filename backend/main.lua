@@ -20,12 +20,22 @@ local raw_json = require("json")
 local logger = require("logger")
 local utils = require("utils")
 
+local function has_non_ascii(str)
+    if type(str) ~= "string" then return false end
+    for i = 1, #str do
+        if str:byte(i) >= 128 then
+            return true
+        end
+    end
+    return false
+end
+
 local sanitize_utf8 -- forward declaration (defined below)
 local json = {
     decode = raw_json.decode,
     encode = function(val)
         local encoded = raw_json.encode(val)
-        if type(encoded) == "string" and encoded:find("[\128-\255]") and type(sanitize_utf8) == "function" then
+        if type(encoded) == "string" and has_non_ascii(encoded) and type(sanitize_utf8) == "function" then
             return sanitize_utf8(encoded)
         end
         return encoded
@@ -918,9 +928,47 @@ end
 
 sanitize_utf8 = function(str)
     if type(str) ~= "string" or str == "" then return "" end
-    local out = {}
-    local i = 1
     local len = #str
+    -- Fast path: validate first without allocating if already valid UTF-8
+    local i = 1
+    local valid = true
+    while i <= len do
+        local b1 = str:byte(i)
+        if b1 < 0x80 then
+            i = i + 1
+        elseif b1 >= 0xC2 and b1 <= 0xDF and i + 1 <= len then
+            local b2 = str:byte(i + 1)
+            if b2 >= 0x80 and b2 <= 0xBF then
+                i = i + 2
+            else
+                valid = false
+                break
+            end
+        elseif b1 >= 0xE0 and b1 <= 0xEF and i + 2 <= len then
+            local b2, b3 = str:byte(i + 1), str:byte(i + 2)
+            if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF then
+                i = i + 3
+            else
+                valid = false
+                break
+            end
+        elseif b1 >= 0xF0 and b1 <= 0xF4 and i + 3 <= len then
+            local b2, b3, b4 = str:byte(i + 1), str:byte(i + 2), str:byte(i + 3)
+            if b2 >= 0x80 and b2 <= 0xBF and b3 >= 0x80 and b3 <= 0xBF and b4 >= 0x80 and b4 <= 0xBF then
+                i = i + 4
+            else
+                valid = false
+                break
+            end
+        else
+            valid = false
+            break
+        end
+    end
+    if valid then return str end
+
+    local out = {}
+    i = 1
     while i <= len do
         local b1 = str:byte(i)
         if b1 < 0x80 then
@@ -965,7 +1013,7 @@ local function get_safe_temp_dir()
     local env_tmp = normalize_win_path(os.getenv("TEMP") or os.getenv("TMP") or "")
     -- Use %TEMP% only when it is pure printable ASCII (CreateProcessA / curl.exe can mangle
     -- non-ASCII Windows usernames like Turkish/Cyrillic/CJK paths). Otherwise use plugin_dir\.sedl_tmp.
-    if env_tmp ~= "" and not env_tmp:find("[\128-\255]") and is_dir(env_tmp) then
+    if env_tmp ~= "" and not has_non_ascii(env_tmp) and is_dir(env_tmp) then
         return env_tmp
     end
     local fallback = normalize_win_path(fs.join(get_plugin_dir(), ".sedl_tmp"))
@@ -1472,7 +1520,7 @@ local function fetch_remote_text(url)
     -- Primary: silent Win32 FFI curl.exe (fast, raw UTF-8, avoids millennium.luavm64 http module crashes)
     if win32_ffi then
         local cmd = string.format(
-            'curl.exe -sSL --max-time 15 -A %s -H %s -o %s -w "%%{http_code}" %s',
+            'curl.exe -sSL --ssl-no-revoke --max-time 15 -A %s -H %s -o %s -w "%%{http_code}" %s',
             quote_win_arg("steam-external-dl/1.0 (Millennium Plugin)"),
             quote_win_arg("Accept: application/json, text/plain, */*"),
             quote_win_arg(tmp_path),
@@ -2346,6 +2394,7 @@ local function http_api_request(method, url, headers, body, content_type, timeou
             "curl.exe",
             "-sS",
             "-L",
+            "--ssl-no-revoke",
             "--max-time", tostring(req_timeout),
             "-X", upper_method,
             "-A", quote_win_arg("steam-external-dl/1.0 (Millennium Plugin)"),
@@ -3238,7 +3287,7 @@ end
 local function parse_semver_parts(ver)
     local cleaned = trim(tostring(ver or "")):gsub("^[vV]", "")
     -- Strip pre-release/build suffix for numeric core comparison
-    local core = cleaned:match("^([0-9]+[%.[0-9]+]*)") or cleaned
+    local core = cleaned:match("^([0-9%.]+)") or cleaned
     local parts = {}
     for num in core:gmatch("%d+") do
         parts[#parts + 1] = tonumber(num) or 0
@@ -3437,7 +3486,7 @@ function install_plugin_update(payload)
     local dl_err = nil
     if win32_ffi then
         local cmd = string.format(
-            'curl.exe -sSL --max-time 180 -A %s -o %s -w "%%{http_code}" %s',
+            'curl.exe -sSL --ssl-no-revoke --max-time 180 -A %s -o %s -w "%%{http_code}" %s',
             quote_win_arg("steam-external-dl/" .. tostring(check.current_version)),
             quote_win_arg(zip_path),
             quote_win_arg(dl_url)

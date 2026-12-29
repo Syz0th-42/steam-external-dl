@@ -15,7 +15,7 @@ import { startAria2Overlay } from "./aria2Overlay";
 import { startFDMOverlay } from "./fdmOverlay";
 import { t } from "./i18n";
 import { initRecentlyViewedEnhancer } from "./recentlyViewedEnhancer";
-import { startUpdateNotifier } from "./updateNotifier";
+import { checkGithubUpdateFromFrontend, startUpdateNotifier } from "./updateNotifier";
 import {
   extractBtih,
   formatBytes,
@@ -208,11 +208,10 @@ const ExternalDownloadCard: React.FC<ExternalDownloadCardProps> = ({
     void fetchMatches();
   }, [fetchMatches, appId]);
 
-  // Passive cached update check so Store card shows a subtle update pill when a new GitHub release exists
+  // Passive cached update check in browser JS (never calls Lua backend on Store page loads)
   useEffect(() => {
     let cancelled = false;
-    void backendApi
-      .checkPluginUpdate(false)
+    void checkGithubUpdateFromFrontend(undefined, false)
       .then((res) => {
         if (!cancelled && res?.ok && res.update_available && res.latest_version) {
           setAvailableUpdateVer(res.latest_version);
@@ -1453,8 +1452,7 @@ const pluginFactory = () => {
     openFolder: (dir: string) => openAria2DownloadFolder({ payload: JSON.stringify({ dir }) }),
   });
   const stopUpdateNotifier = startUpdateNotifier({
-    checkUpdate: (force?: boolean) =>
-      checkPluginUpdateRpc({ payload: JSON.stringify({ force: Boolean(force) }) }),
+    checkUpdate: (force?: boolean) => checkGithubUpdateFromFrontend(undefined, Boolean(force)),
     installUpdate: (downloadUrl?: string) =>
       installPluginUpdateRpc({
         payload: JSON.stringify(downloadUrl ? { download_url: downloadUrl } : {}),

@@ -28,6 +28,7 @@ import type {
 } from "./matcher";
 import { detectActiveTheme, injectStyles } from "./styles";
 import { t } from "./i18n";
+import { checkGithubUpdateFromFrontend, PLUGIN_CURRENT_VERSION } from "./updateNotifier";
 
 const PLUGIN_ID = "steam-external-dl";
 
@@ -500,7 +501,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   const [banner, setBanner] = useState<BannerState | null>(null);
 
   // GitHub Updater state
-  const [pluginVersion, setPluginVersion] = useState("3.0.2");
+  const [pluginVersion, setPluginVersion] = useState("3.0.3");
   const [updateInfo, setUpdateInfo] = useState<PluginUpdateCheckResponse | null>(null);
   const [updateInstalledVer, setUpdateInstalledVer] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -574,8 +575,7 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
     }
     setDetectedTheme(detectActiveTheme(ownerDoc));
     void loadConfig().then(() => {
-      void backendApi
-        .checkPluginUpdate(false)
+      void checkGithubUpdateFromFrontend(PLUGIN_CURRENT_VERSION, false)
         .then((res) => {
           if (res && res.ok) {
             setUpdateInfo(res);
@@ -591,7 +591,10 @@ export const SourcesView: React.FC<SourcesViewProps> = ({
   const handleCheckUpdates = async () => {
     setBusyAction("check-update");
     try {
-      const res = await backendApi.checkPluginUpdate(true);
+      let res = await checkGithubUpdateFromFrontend(pluginVersion, true);
+      if (!res.ok) {
+        res = await backendApi.checkPluginUpdate(true);
+      }
       setUpdateInfo(res);
       if (res.ok) {
         if (res.current_version) setPluginVersion(res.current_version);
